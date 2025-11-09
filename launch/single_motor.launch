@@ -6,5 +6,10 @@
     <param name="can_iface" value="can0"/>
     <param name="motor_id" value="127"/>
     <param name="joint_name" value="robstride_joint"/>
+    <param name="run_mode_default" value="2"/>
+    <param name="vel_limit_rad_s" value="5.0"/>
+    <param name="vel_deadman_timeout_ms" value="300"/>
+    <param name="cmd_rate_hz" value="50"/>
+    <param name="auto_disable_after_enable" value="false"/>
   </node>
 </launch>
