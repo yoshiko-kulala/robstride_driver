@@ -52,6 +52,12 @@ uint8_t ExtractType(const can_frame& frame) {
   return static_cast<uint8_t>((frame.can_id & CAN_EFF_MASK) >> 24);
 }
 
+int16_t ReadI16BE(const can_frame& frame, size_t offset) {
+  const uint16_t high = frame.data[offset];
+  const uint16_t low = frame.data[offset + 1];
+  return static_cast<int16_t>((high << 8) | low);
+}
+
 int16_t ReadI16LE(const can_frame& frame, size_t offset) {
   const uint16_t low = frame.data[offset];
   const uint16_t high = frame.data[offset + 1];
@@ -61,6 +67,19 @@ int16_t ReadI16LE(const can_frame& frame, size_t offset) {
 double ClampDouble(double value, double min_value, double max_value) {
   return std::max(min_value, std::min(max_value, value));
 }
+
+double NormalizeRaw(int16_t raw) {
+  const double clamped =
+      ClampDouble(static_cast<double>(raw), -32767.0, 32767.0);
+  return clamped / 32767.0;
+}
+
+double MapRawToRange(int16_t raw, double min_val, double max_val) {
+  const double normalized = NormalizeRaw(raw);  // [-1, 1]
+  const double scaled = (normalized + 1.0) * 0.5;  // [0,1]
+  return min_val + (max_val - min_val) * scaled;
+}
+
 
 enum class RunMode : uint8_t {
   kVelocity = 2,
@@ -77,10 +96,13 @@ class RobstrideDriverNode {
         private_nh_("~"),
         motor_id_(0x7F),
         host_id_(kDefaultHostId),
-        angle_scale_(0.001),
-        velocity_scale_(0.001),
-        torque_scale_(0.001),
-        temperature_scale_(0.1),
+        angle_min_rad_(-12.57),
+        angle_max_rad_(12.57),
+        velocity_min_rad_s_(-20.0),
+        velocity_max_rad_s_(20.0),
+        torque_min_nm_(-60.0),
+        torque_max_nm_(60.0),
+        temperature_c_per_count_(0.1),
         auto_disable_after_enable_(false),
         auto_disable_delay_sec_(kDefaultAutoDisableDelayMs / 1000.0),
         initial_handshake_(false),
@@ -120,10 +142,13 @@ class RobstrideDriverNode {
     private_nh_.param("motor_id", motor_id_param, 0x7F);
     motor_id_ = static_cast<uint8_t>(motor_id_param & 0xFF);
 
-    private_nh_.param("angle_scale", angle_scale_, 0.001);
-    private_nh_.param("velocity_scale", velocity_scale_, 0.001);
-    private_nh_.param("torque_scale", torque_scale_, 0.001);
-    private_nh_.param("temperature_scale", temperature_scale_, 0.1);
+    private_nh_.param("angle_min_rad", angle_min_rad_, -12.57);
+    private_nh_.param("angle_max_rad", angle_max_rad_, 12.57);
+    private_nh_.param("velocity_min_rad_s", velocity_min_rad_s_, -20.0);
+    private_nh_.param("velocity_max_rad_s", velocity_max_rad_s_, 20.0);
+    private_nh_.param("torque_min_nm", torque_min_nm_, -60.0);
+    private_nh_.param("torque_max_nm", torque_max_nm_, 60.0);
+    private_nh_.param("temperature_c_per_count", temperature_c_per_count_, 0.1);
     private_nh_.param("auto_disable_after_enable", auto_disable_after_enable_, false);
     private_nh_.param("auto_disable_on_fault", auto_disable_on_fault_, false);
     double auto_disable_delay_ms = kDefaultAutoDisableDelayMs;
@@ -555,21 +580,27 @@ class RobstrideDriverNode {
   }
 
   void PublishJointState(const can_frame& frame) {
-    const int16_t raw_angle = ReadI16LE(frame, 0);
-    const int16_t raw_velocity = ReadI16LE(frame, 2);
-    const int16_t raw_torque = ReadI16LE(frame, 4);
-    const int16_t raw_temperature = ReadI16LE(frame, 6);
+    const int16_t raw_angle = ReadI16BE(frame, 0);
+    const int16_t raw_velocity = ReadI16BE(frame, 2);
+    const int16_t raw_torque = ReadI16BE(frame, 4);
+    const int16_t raw_temperature = ReadI16BE(frame, 6);
+    const double angle = MapRawToRange(raw_angle, angle_min_rad_, angle_max_rad_);
+    const double velocity =
+        MapRawToRange(raw_velocity, velocity_min_rad_s_, velocity_max_rad_s_);
+    const double torque =
+        MapRawToRange(raw_torque, torque_min_nm_, torque_max_nm_);
+    const double temperature_c =
+        static_cast<double>(raw_temperature) * temperature_c_per_count_;
 
     sensor_msgs::JointState msg;
     msg.header.stamp = ros::Time::now();
     msg.name.push_back(joint_name_);
-    msg.position.push_back(static_cast<double>(raw_angle) * angle_scale_);
-    msg.velocity.push_back(static_cast<double>(raw_velocity) * velocity_scale_);
-    msg.effort.push_back(static_cast<double>(raw_torque) * torque_scale_);
+    msg.position.push_back(angle);
+    msg.velocity.push_back(velocity);
+    msg.effort.push_back(torque);
 
-    // 温度は effort 配列に載せられないのでログとして表示
     ROS_DEBUG_STREAM("Temp raw " << raw_temperature << " => "
-                     << static_cast<double>(raw_temperature) * temperature_scale_);
+                     << temperature_c << " degC");
 
     joint_pub_.publish(msg);
 
@@ -618,6 +649,13 @@ class RobstrideDriverNode {
         age_ms = (array.header.stamp - last_feedback_time_).toSec() * 1000.0;
       }
     }
+    const double angle = MapRawToRange(raw_angle, angle_min_rad_, angle_max_rad_);
+    const double velocity =
+        MapRawToRange(raw_velocity, velocity_min_rad_s_, velocity_max_rad_s_);
+    const double torque =
+        MapRawToRange(raw_torque, torque_min_nm_, torque_max_nm_);
+    const double temperature_c =
+        static_cast<double>(raw_temperature) * temperature_c_per_count_;
 
     const bool timed_out = !has_feedback || (age_ms > timeout_sec_ * 1000.0);
     if (timed_out) {
@@ -648,15 +686,11 @@ class RobstrideDriverNode {
     status.values.push_back(make_value("temperature_raw", std::to_string(raw_temperature)));
     status.values.push_back(
         make_value("run_mode", std::to_string(static_cast<int>(run_mode_snapshot))));
-    status.values.push_back(make_value(
-        "angle", std::to_string(static_cast<double>(raw_angle) * angle_scale_)));
-    status.values.push_back(make_value(
-        "velocity", std::to_string(static_cast<double>(raw_velocity) * velocity_scale_)));
-    status.values.push_back(make_value(
-        "torque", std::to_string(static_cast<double>(raw_torque) * torque_scale_)));
-    status.values.push_back(make_value(
-        "temperature_degC",
-        std::to_string(static_cast<double>(raw_temperature) * temperature_scale_)));
+    status.values.push_back(make_value("angle", std::to_string(angle)));
+    status.values.push_back(make_value("velocity", std::to_string(velocity)));
+    status.values.push_back(make_value("torque", std::to_string(torque)));
+    status.values.push_back(
+        make_value("temperature_degC", std::to_string(temperature_c)));
 
     array.status.push_back(status);
     diagnostics_pub_.publish(array);
@@ -729,10 +763,13 @@ class RobstrideDriverNode {
   std::string joint_name_;
   uint8_t motor_id_;
   uint8_t host_id_;
-  double angle_scale_;
-  double velocity_scale_;
-  double torque_scale_;
-  double temperature_scale_;
+  double angle_min_rad_;
+  double angle_max_rad_;
+  double velocity_min_rad_s_;
+  double velocity_max_rad_s_;
+  double torque_min_nm_;
+  double torque_max_nm_;
+  double temperature_c_per_count_;
 
   ros::Publisher joint_pub_;
   ros::Publisher target_vel_pub_;

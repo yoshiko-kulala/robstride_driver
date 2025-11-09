@@ -50,10 +50,10 @@ rosrun robstride_driver robstride_driver_node _can_iface:=can0 _motor_id:=127
 | `~motor_id` | `127` | ターゲット motor_id (0x00-0xFF) |
 | `~host_id` | `0xFD` | CAN ID 中のホスト側フィールド |
 | `~joint_name` | `robstride_joint` | Publish する JointState の name |
-| `~angle_scale` | `0.001` | Type2 angle raw に掛けるスケール |
-| `~velocity_scale` | `0.001` | velocity raw スケール |
-| `~torque_scale` | `0.001` | torque raw スケール |
-| `~temperature_scale` | `0.1` | temperature raw スケール（ログ用途） |
+| `~angle_min_rad` / `~angle_max_rad` | `-12.57 / 12.57` | Type2 angle raw の範囲（rad） |
+| `~velocity_min_rad_s` / `~velocity_max_rad_s` | `-20.0 / 20.0` | 速度の範囲（rad/s） |
+| `~torque_min_nm` / `~torque_max_nm` | `-60.0 / 60.0` | 推定トルクの範囲（Nm） |
+| `~temperature_c_per_count` | `0.1` | 温度 raw を実温度へ変換する係数（RS03既定） |
 | `~auto_disable_after_enable` | `false` | Enable呼び出し後に自動でDisableを送る（検証時のみ true に）|
 | `~auto_disable_delay_ms` | `200` | 自動Disableまでの待ち時間 |
 | `~initial_handshake` | `false` | 起動直後に Enable→Disable を差し込みたい場合のみ true |
@@ -88,6 +88,8 @@ rosrun robstride_driver robstride_driver_node _can_iface:=can0 _motor_id:=127
 | `~auto_disable_on_fault` | `false` | `ERROR` 検出時に自動でDisableを送る |
 
 ノード起動中は `/diagnostics` (`diagnostic_msgs/DiagnosticArray`) に `robstride_motor_<id>` ステータスを10HzでPublishします。`WARN` はDisabled状態、`ERROR` は通信タイムアウト等を表します。`~auto_disable_on_fault:=true` の場合、`ERROR` 検出で即座にDisableを送信し、安全側に倒します。
+
+Type2フィードバック（角度/速度/トルク/温度）は黙っていると16bit raw値で返りますが、ノード側で `angle_*` / `velocity_*` / `torque_*` / `temperature_c_per_count` を用いた線形変換を行い、`/diagnostics` と `/feedback/joint_state` には実単位（rad, rad/s, Nm, ℃）で流れるようになっています。実機に合わせて範囲を微調整したい場合はこれらパラメータを変更してください。
 
 ### 4.1 速度制御（run_mode=2）
 
