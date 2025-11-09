@@ -1,5 +1,6 @@
 #include "robstride_driver/can_interface.h"
 
+#include <cerrno>
 #include <cstring>
 #include <iostream>
 
@@ -85,16 +86,21 @@ bool CanInterface::readFrame(can_frame& frame) {
     return false;
   }
 
-  const ssize_t bytes = ::read(socket_fd_, &frame, sizeof(frame));
-  if (bytes < 0) {
-    std::perror("read");
-    return false;
+  while (true) {
+    const ssize_t bytes = ::read(socket_fd_, &frame, sizeof(frame));
+    if (bytes < 0) {
+      if (errno == EINTR) {
+        continue;  // interrupted by signal, retry read
+      }
+      std::perror("read");
+      return false;
+    }
+    if (bytes != static_cast<ssize_t>(sizeof(frame))) {
+      std::cerr << "Short read from CAN socket\n";
+      return false;
+    }
+    return true;
   }
-  if (bytes != static_cast<ssize_t>(sizeof(frame))) {
-    std::cerr << "Short read from CAN socket\n";
-    return false;
-  }
-  return true;
 }
 
 }  // namespace robstride_driver

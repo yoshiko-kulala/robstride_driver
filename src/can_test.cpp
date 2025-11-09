@@ -1,8 +1,10 @@
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <csignal>
 #include <iomanip>
 #include <iostream>
+#include <poll.h>
 #include <sstream>
 
 #include "robstride_driver/can_interface.h"
@@ -51,16 +53,33 @@ int main(int argc, char** argv) {
   }
   std::cout << "Test frame sent. Listening for frames (Ctrl+C to exit).\n";
 
+  const int fd = can.nativeHandle();
   while (keep_running.load()) {
-    can_frame frame {};
-    if (!can.readFrame(frame)) {
-      if (!keep_running.load()) {
-        break;
+    pollfd pfd {};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    const int ret = ::poll(&pfd, 1, 200);
+    if (ret < 0) {
+      if (errno == EINTR) {
+        continue;
       }
-      std::cerr << "Failed to read frame\n";
+      std::perror("poll");
       return 1;
     }
-    std::cout << FormatFrame(frame) << std::endl;
+    if (ret == 0) {
+      continue;  // timeout: re-check keep_running
+    }
+    if (pfd.revents & POLLIN) {
+      can_frame frame {};
+      if (!can.readFrame(frame)) {
+        if (!keep_running.load()) {
+          break;
+        }
+        std::cerr << "Failed to read frame\n";
+        return 1;
+      }
+      std::cout << FormatFrame(frame) << std::endl;
+    }
   }
 
   std::cout << "Exiting can_test.\n";

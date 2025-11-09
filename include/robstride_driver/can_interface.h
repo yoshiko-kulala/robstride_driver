@@ -16,6 +16,7 @@ class CanInterface {
   bool open();
   void close();
   bool isOpen() const { return socket_fd_ >= 0; }
+  int nativeHandle() const { return socket_fd_; }
 
   bool sendFrame(uint32_t can_id, const std::array<uint8_t, 8>& data);
   bool readFrame(can_frame& frame);
