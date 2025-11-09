@@ -4,7 +4,9 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <poll.h>
 #include <ros/ros.h>
 #include <sensor_msgs/JointState.h>
@@ -12,6 +14,9 @@
 #include <string>
 #include <thread>
 
+#include <diagnostic_msgs/DiagnosticArray.h>
+#include <diagnostic_msgs/DiagnosticStatus.h>
+#include <diagnostic_msgs/KeyValue.h>
 #include "robstride_driver/Disable.h"
 #include "robstride_driver/can_interface.h"
 
@@ -23,6 +28,8 @@ constexpr uint8_t kTypeDisable = 0x04;
 constexpr uint8_t kTypeZero = 0x06;
 constexpr uint8_t kDefaultHostId = 0xFD;
 constexpr double kDefaultAutoDisableDelayMs = 200.0;
+constexpr double kDefaultDiagnosticsHz = 10.0;
+constexpr double kDefaultTimeoutMs = 500.0;
 
 uint32_t MakeCanId(uint8_t type, uint8_t host_field, uint8_t motor_id) {
   const uint32_t type_bits = static_cast<uint32_t>(type & 0x1F) << 24;
@@ -57,7 +64,15 @@ class RobstrideDriverNode {
         auto_disable_after_enable_(true),
         auto_disable_delay_sec_(kDefaultAutoDisableDelayMs / 1000.0),
         initial_handshake_(true),
+        timeout_sec_(kDefaultTimeoutMs / 1000.0),
+        auto_disable_on_fault_(false),
         motor_enabled_(false),
+        last_feedback_valid_(false),
+        fault_latched_(false),
+        last_raw_angle_(0),
+        last_raw_velocity_(0),
+        last_raw_torque_(0),
+        last_raw_temperature_(0),
         running_(false) {}
 
   ~RobstrideDriverNode() { Shutdown(); }
@@ -79,10 +94,18 @@ class RobstrideDriverNode {
     private_nh_.param("torque_scale", torque_scale_, 0.001);
     private_nh_.param("temperature_scale", temperature_scale_, 0.1);
     private_nh_.param("auto_disable_after_enable", auto_disable_after_enable_, true);
+    private_nh_.param("auto_disable_on_fault", auto_disable_on_fault_, false);
     double auto_disable_delay_ms = kDefaultAutoDisableDelayMs;
     private_nh_.param("auto_disable_delay_ms", auto_disable_delay_ms, kDefaultAutoDisableDelayMs);
+    double timeout_ms = kDefaultTimeoutMs;
+    private_nh_.param("timeout_ms", timeout_ms, kDefaultTimeoutMs);
     private_nh_.param("initial_handshake", initial_handshake_, true);
+    double diagnostics_hz = kDefaultDiagnosticsHz;
+    private_nh_.param("diagnostics_hz", diagnostics_hz, kDefaultDiagnosticsHz);
     auto_disable_delay_sec_ = auto_disable_delay_ms / 1000.0;
+    timeout_sec_ = timeout_ms / 1000.0;
+    const double diagnostics_period =
+        (diagnostics_hz <= 0.0) ? (1.0 / kDefaultDiagnosticsHz) : (1.0 / diagnostics_hz);
 
     can_interface_ = std::make_unique<robstride_driver::CanInterface>(can_iface_);
     if (!can_interface_->open()) {
@@ -91,12 +114,16 @@ class RobstrideDriverNode {
     }
 
     joint_pub_ = nh_.advertise<sensor_msgs::JointState>("/robstride/joint_state", 10);
+    diagnostics_pub_ = nh_.advertise<diagnostic_msgs::DiagnosticArray>("/diagnostics", 10);
     enable_srv_ = nh_.advertiseService("/robstride/enable",
                                        &RobstrideDriverNode::HandleEnable, this);
     disable_srv_ = nh_.advertiseService("/robstride/disable",
                                         &RobstrideDriverNode::HandleDisable, this);
     set_zero_srv_ = nh_.advertiseService("/robstride/set_zero",
                                          &RobstrideDriverNode::HandleSetZero, this);
+    diagnostics_timer_ = nh_.createTimer(
+        ros::Duration(diagnostics_period),
+        &RobstrideDriverNode::DiagnosticsTimerCb, this);
 
     if (initial_handshake_) {
       PerformHandshake();
@@ -114,7 +141,11 @@ class RobstrideDriverNode {
   bool HandleEnable(std_srvs::Trigger::Request&, std_srvs::Trigger::Response& res) {
     std::array<uint8_t, 8> payload{};
     if (SendCommand(kTypeEnable, payload)) {
-      motor_enabled_ = true;
+      {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        motor_enabled_ = true;
+        fault_latched_ = false;
+      }
       ScheduleAutoDisable();
       res.success = true;
       res.message = "Enable frame sent";
@@ -130,8 +161,12 @@ class RobstrideDriverNode {
     std::array<uint8_t, 8> payload{};
     payload[0] = req.clear_fault ? 1 : 0;
     if (SendCommand(kTypeDisable, payload)) {
-      motor_enabled_ = false;
-      auto_disable_timer_.stop();
+      {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        motor_enabled_ = false;
+        fault_latched_ = false;
+      }
+      StopAutoDisableTimer();
       res.success = true;
       res.message = "Disable frame sent";
     } else {
@@ -176,7 +211,11 @@ class RobstrideDriverNode {
     StopAutoDisableTimer();
     std::array<uint8_t, 8> payload{};
     if (SendCommand(kTypeDisable, payload)) {
-      motor_enabled_ = false;
+      {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        motor_enabled_ = false;
+        fault_latched_ = false;
+      }
       ROS_INFO("Auto disable sent after enable");
     }
   }
@@ -243,6 +282,127 @@ class RobstrideDriverNode {
                      << static_cast<double>(raw_temperature) * temperature_scale_);
 
     joint_pub_.publish(msg);
+
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      last_raw_angle_ = raw_angle;
+      last_raw_velocity_ = raw_velocity;
+      last_raw_torque_ = raw_torque;
+      last_raw_temperature_ = raw_temperature;
+      last_feedback_time_ = msg.header.stamp;
+      last_feedback_valid_ = true;
+    }
+  }
+
+  void DiagnosticsTimerCb(const ros::TimerEvent&) {
+    if (!diagnostics_pub_) {
+      return;
+    }
+    diagnostic_msgs::DiagnosticArray array;
+    array.header.stamp = ros::Time::now();
+
+    diagnostic_msgs::DiagnosticStatus status;
+    status.name = "robstride_motor_" + std::to_string(static_cast<int>(motor_id_));
+    status.hardware_id =
+        "robstride_" + std::to_string(static_cast<int>(motor_id_));
+
+    double age_ms = std::numeric_limits<double>::infinity();
+    bool motor_enabled = false;
+    bool has_feedback = false;
+    int16_t raw_angle = 0;
+    int16_t raw_velocity = 0;
+    int16_t raw_torque = 0;
+    int16_t raw_temperature = 0;
+
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      motor_enabled = motor_enabled_;
+      has_feedback = last_feedback_valid_;
+      raw_angle = last_raw_angle_;
+      raw_velocity = last_raw_velocity_;
+      raw_torque = last_raw_torque_;
+      raw_temperature = last_raw_temperature_;
+      if (last_feedback_valid_) {
+        age_ms = (array.header.stamp - last_feedback_time_).toSec() * 1000.0;
+      }
+    }
+
+    const bool timed_out = !has_feedback || (age_ms > timeout_sec_ * 1000.0);
+    if (timed_out) {
+      status.level = diagnostic_msgs::DiagnosticStatus::ERROR;
+      status.message = "TIMEOUT";
+    } else if (!motor_enabled) {
+      status.level = diagnostic_msgs::DiagnosticStatus::WARN;
+      status.message = "DISABLED";
+    } else {
+      status.level = diagnostic_msgs::DiagnosticStatus::OK;
+      status.message = "ENABLED";
+    }
+
+    auto make_value = [](const std::string& key, const std::string& value) {
+      diagnostic_msgs::KeyValue kv;
+      kv.key = key;
+      kv.value = value;
+      return kv;
+    };
+
+    status.values.push_back(make_value("motor_enabled", motor_enabled ? "true" : "false"));
+    status.values.push_back(make_value("last_feedback_ms",
+                                       has_feedback ? std::to_string(age_ms) : "n/a"));
+    status.values.push_back(make_value("timeout_ms", std::to_string(timeout_sec_ * 1000.0)));
+    status.values.push_back(make_value("angle_raw", std::to_string(raw_angle)));
+    status.values.push_back(make_value("velocity_raw", std::to_string(raw_velocity)));
+    status.values.push_back(make_value("torque_raw", std::to_string(raw_torque)));
+    status.values.push_back(make_value("temperature_raw", std::to_string(raw_temperature)));
+    status.values.push_back(make_value(
+        "angle", std::to_string(static_cast<double>(raw_angle) * angle_scale_)));
+    status.values.push_back(make_value(
+        "velocity", std::to_string(static_cast<double>(raw_velocity) * velocity_scale_)));
+    status.values.push_back(make_value(
+        "torque", std::to_string(static_cast<double>(raw_torque) * torque_scale_)));
+    status.values.push_back(make_value(
+        "temperature_degC",
+        std::to_string(static_cast<double>(raw_temperature) * temperature_scale_)));
+
+    array.status.push_back(status);
+    diagnostics_pub_.publish(array);
+
+    if (timed_out) {
+      MaybeAutoDisableOnFault("timeout");
+    } else {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      fault_latched_ = false;
+    }
+  }
+
+  void MaybeAutoDisableOnFault(const std::string& reason) {
+    if (!auto_disable_on_fault_) {
+      return;
+    }
+
+    bool should_disable = false;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      if (fault_latched_ || !motor_enabled_) {
+        return;
+      }
+      fault_latched_ = true;
+      should_disable = true;
+    }
+
+    if (!should_disable) {
+      return;
+    }
+
+    std::array<uint8_t, 8> payload{};
+    if (SendCommand(kTypeDisable, payload)) {
+      {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        motor_enabled_ = false;
+      }
+      StopAutoDisableTimer();
+      ROS_WARN_STREAM("Auto disable triggered due to " << reason);
+    }
   }
 
   void Shutdown() {
@@ -252,6 +412,9 @@ class RobstrideDriverNode {
       }
     }
     StopAutoDisableTimer();
+    if (diagnostics_timer_.isValid()) {
+      diagnostics_timer_.stop();
+    }
     if (can_interface_) {
       can_interface_->close();
     }
@@ -275,17 +438,31 @@ class RobstrideDriverNode {
   double temperature_scale_;
 
   ros::Publisher joint_pub_;
+  ros::Publisher diagnostics_pub_;
   ros::ServiceServer enable_srv_;
   ros::ServiceServer disable_srv_;
   ros::ServiceServer set_zero_srv_;
   ros::Timer auto_disable_timer_;
+  ros::Timer diagnostics_timer_;
 
   std::unique_ptr<robstride_driver::CanInterface> can_interface_;
   std::thread rx_thread_;
   bool auto_disable_after_enable_;
   double auto_disable_delay_sec_;
   bool initial_handshake_;
+  double timeout_sec_;
+  bool auto_disable_on_fault_;
+
   bool motor_enabled_;
+  bool last_feedback_valid_;
+  bool fault_latched_;
+  ros::Time last_feedback_time_;
+  int16_t last_raw_angle_;
+  int16_t last_raw_velocity_;
+  int16_t last_raw_torque_;
+  int16_t last_raw_temperature_;
+  std::mutex state_mutex_;
+
   std::atomic_bool running_;
 };
 

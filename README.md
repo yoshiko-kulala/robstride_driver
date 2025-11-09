@@ -75,3 +75,15 @@ rosrun robstride_driver robstride_driver_node _can_iface:=can0 _motor_id:=127
 3. `rosservice call /robstride/disable '{clear_fault: false}'` … Disable フレーム送出
 
 ※ 実機ではDisable送信時にType2が返ってくる構成のため、デフォルトではEnable後に自動でDisableを送ってステータスだけ確認するモードになっています。モータを励磁したままにしたい場合は `auto_disable_after_enable:=false` や `initial_handshake:=false` にしてください。
+
+## Phase 4 Diagnostics / Safety
+
+追加パラメータ:
+
+| Name | Default | 説明 |
+| --- | --- | --- |
+| `~diagnostics_hz` | `10.0` | `/diagnostics` Publish周期 (Hz) |
+| `~timeout_ms` | `500.0` | Type2受信が途絶えてエラー扱いにするまでの閾値 |
+| `~auto_disable_on_fault` | `false` | `ERROR` 検出時に自動でDisableを送る |
+
+ノード起動中は `/diagnostics` (`diagnostic_msgs/DiagnosticArray`) に `robstride_motor_<id>` ステータスを10HzでPublishします。`WARN` はDisabled状態、`ERROR` は通信タイムアウト等を表します。`~auto_disable_on_fault:=true` の場合、`ERROR` 検出で即座にDisableを送信し、安全側に倒します。

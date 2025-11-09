@@ -13,6 +13,7 @@ find_package(catkin REQUIRED COMPONENTS
   roscpp
   sensor_msgs
   std_srvs
+  diagnostic_msgs
   message_generation
 )
 
@@ -105,7 +106,7 @@ generate_messages(
 catkin_package(
   INCLUDE_DIRS include
   LIBRARIES ${PROJECT_NAME}_can_interface
-  CATKIN_DEPENDS roscpp sensor_msgs std_srvs message_runtime
+  CATKIN_DEPENDS roscpp sensor_msgs std_srvs diagnostic_msgs message_runtime
 )
 
 ###########
