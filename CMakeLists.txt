@@ -11,6 +11,9 @@ add_compile_options(-std=c++14)
 ## is used, also find other catkin packages
 find_package(catkin REQUIRED COMPONENTS
   roscpp
+  sensor_msgs
+  std_srvs
+  message_generation
 )
 
 ## System dependencies are found with CMake's conventions
@@ -53,12 +56,10 @@ find_package(catkin REQUIRED COMPONENTS
 #   Message2.msg
 # )
 
-## Generate services in the 'srv' folder
-# add_service_files(
-#   FILES
-#   Service1.srv
-#   Service2.srv
-# )
+add_service_files(
+  FILES
+  Disable.srv
+)
 
 ## Generate actions in the 'action' folder
 # add_action_files(
@@ -68,10 +69,9 @@ find_package(catkin REQUIRED COMPONENTS
 # )
 
 ## Generate added messages and services with any dependencies listed here
-# generate_messages(
-#   DEPENDENCIES
-#   std_msgs  # Or other packages containing msgs
-# )
+generate_messages(
+  DEPENDENCIES
+)
 
 ################################################
 ## Declare ROS dynamic reconfigure parameters ##
@@ -105,7 +105,7 @@ find_package(catkin REQUIRED COMPONENTS
 catkin_package(
   INCLUDE_DIRS include
   LIBRARIES ${PROJECT_NAME}_can_interface
-  CATKIN_DEPENDS roscpp
+  CATKIN_DEPENDS roscpp sensor_msgs std_srvs message_runtime
 )
 
 ###########
@@ -141,6 +141,17 @@ add_executable(robstride_minimal
 )
 
 target_link_libraries(robstride_minimal
+  ${PROJECT_NAME}_can_interface
+  ${catkin_LIBRARIES}
+)
+
+add_executable(robstride_driver_node
+  src/robstride_driver_node.cpp
+)
+
+add_dependencies(robstride_driver_node ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+
+target_link_libraries(robstride_driver_node
   ${PROJECT_NAME}_can_interface
   ${catkin_LIBRARIES}
 )
