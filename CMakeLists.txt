@@ -136,6 +136,15 @@ target_link_libraries(can_test
   ${catkin_LIBRARIES}
 )
 
+add_executable(robstride_minimal
+  src/robstride_minimal.cpp
+)
+
+target_link_libraries(robstride_minimal
+  ${PROJECT_NAME}_can_interface
+  ${catkin_LIBRARIES}
+)
+
 ## Rename C++ executable without prefix
 ## The above recommended prefix causes long target names, the following renames the
 ## target back to the shorter version for ease of user use
